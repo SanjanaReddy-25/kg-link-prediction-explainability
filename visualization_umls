@@ -1,0 +1,575 @@
+
+
+import os
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib
+matplotlib.use('Agg')
+from torch_geometric.nn import GATv2Conv
+from torch_geometric.explain import Explainer, GNNExplainer
+from pykeen.datasets import UMLS
+from scipy.stats import spearmanr
+from sklearn.metrics import roc_curve, auc
+import warnings
+warnings.filterwarnings('ignore')
+
+torch.manual_seed(42)
+np.random.seed(42)
+
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+print(f"Using device: {device}")
+
+
+RESULTS_DIR = 'results_umls_2hop_FINAL'
+model_path = f'{RESULTS_DIR}/gatv2_umls.pt'
+train_log_path = f'{RESULTS_DIR}/train_log.csv'
+output_dir = 'results_figures'
+
+
+print("Loading UMLS...")
+dataset = UMLS()
+train_triples = dataset.training.mapped_triples
+val_triples = dataset.validation.mapped_triples
+test_triples = dataset.testing.mapped_triples
+num_entities = dataset.num_entities
+num_relations = dataset.num_relations
+
+entity_to_id = dataset.training.entity_to_id
+relation_to_id = dataset.training.relation_to_id
+id_to_entity = {v: k for k, v in entity_to_id.items()}
+id_to_relation = {v: k for k, v in relation_to_id.items()}
+
+# Build edge_index with inverse relations
+heads, relations, tails = train_triples[:, 0], train_triples[:, 1], train_triples[:, 2]
+edge_index = torch.stack([
+    torch.cat([heads, tails]),
+    torch.cat([tails, heads])
+], dim=0).to(device)
+edge_type = torch.cat([relations, relations + num_relations]).to(device)
+
+all_true_triples = set()
+for split in [train_triples, val_triples, test_triples]:
+    for h, r, t in split.tolist():
+        all_true_triples.add((h, r, t))
+
+
+class GATv2DistMultLinkPredictor(nn.Module):
+    def __init__(self, num_entities, num_relations,
+                 emb_dim=200, hidden_dim=200, heads=4, dropout=0.3):
+        super().__init__()
+        self.dropout = dropout
+        self.emb_dim = emb_dim
+        self.entity_emb = nn.Embedding(num_entities, emb_dim)
+        self.relation_emb = nn.Embedding(num_relations, emb_dim)
+        self.conv1 = GATv2Conv(
+            in_channels=emb_dim, out_channels=hidden_dim // heads,
+            heads=heads, dropout=dropout, concat=True, add_self_loops=True
+        )
+        self.conv2 = GATv2Conv(
+            in_channels=hidden_dim, out_channels=emb_dim,
+            heads=1, dropout=dropout, concat=False, add_self_loops=True
+        )
+        self.bn1 = nn.BatchNorm1d(hidden_dim)
+        self.bn2 = nn.BatchNorm1d(emb_dim)
+        self.attention_weights = None
+
+    def encode(self, edge_index, return_attention=False):
+        x = self.entity_emb.weight
+        if return_attention:
+            x, (ei, attn) = self.conv1(
+                x, edge_index, return_attention_weights=True
+            )
+            self.attention_weights = (ei, attn)
+        else:
+            x = self.conv1(x, edge_index)
+        x = self.bn1(x)
+        x = F.elu(x)
+        x = F.dropout(x, p=self.dropout, training=self.training)
+        x = self.conv2(x, edge_index)
+        x = self.bn2(x)
+        return x
+
+    def distmult_score(self, h_emb, r_emb, t_emb):
+        return (h_emb * r_emb * t_emb).sum(dim=-1)
+
+    def forward(self, edge_index, head_idx, rel_idx, tail_idx):
+        z = self.encode(edge_index)
+        return self.distmult_score(
+            z[head_idx], self.relation_emb(rel_idx), z[tail_idx]
+        )
+
+
+model = GATv2DistMultLinkPredictor(
+    num_entities=num_entities, num_relations=num_relations,
+    emb_dim=200, hidden_dim=200, heads=4, dropout=0.3
+).to(device)
+
+if not os.path.exists(model_path):
+    print(f"ERROR: {model_path} not found.")
+    exit(1)
+model.load_state_dict(torch.load(model_path, map_location=device))
+model.eval()
+print("Model loaded successfully.")
+
+os.makedirs(output_dir, exist_ok=True)
+
+
+if os.path.exists(train_log_path):
+    df = pd.read_csv(train_log_path)
+    fig, ax = plt.subplots(figsize=(8, 5))
+    ax.plot(df['epoch'], df['loss'],
+            color='steelblue', linewidth=1.8)
+    ax.set_xlabel('Epoch', fontsize=12)
+    ax.set_ylabel('BCE Loss', fontsize=12)
+    ax.set_title('Training Loss - GATv2 + DistMult on UMLS',
+                 fontsize=13)
+    ax.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(f'{output_dir}/training_loss.png',
+                dpi=150, bbox_inches='tight')
+    plt.close()
+    print("Saved training_loss.png")
+
+    fig, ax = plt.subplots(figsize=(8, 5))
+    val_df = df.dropna(subset=['val_mrr'])
+    ax.plot(val_df['epoch'], val_df['val_mrr'],
+            color='darkorange', marker='o', markersize=5,
+            linewidth=1.8)
+    ax.set_xlabel('Epoch', fontsize=12)
+    ax.set_ylabel('Validation MRR', fontsize=12)
+    ax.set_title('Validation MRR over Training', fontsize=13)
+    ax.grid(True, alpha=0.3)
+    best = val_df['val_mrr'].max()
+    ax.axhline(y=best, color='red', linestyle='--', alpha=0.6,
+               label=f'Best Val MRR = {best:.4f}')
+    ax.legend(fontsize=11)
+    plt.tight_layout()
+    plt.savefig(f'{output_dir}/validation_mrr.png',
+                dpi=150, bbox_inches='tight')
+    plt.close()
+    print("Saved validation_mrr.png")
+else:
+    print(f"No training log at {train_log_path}. Skipping loss/MRR plots.")
+
+
+print("\nComputing ROC curve...")
+model.eval()
+entity_emb = model.encode(edge_index)
+auc_labels = []
+auc_scores = []
+
+with torch.no_grad():
+    for idx in range(len(test_triples)):
+        h, r, t = test_triples[idx].tolist()
+        r_emb = model.relation_emb(torch.tensor([r], device=device))
+        h_emb = entity_emb[h].unsqueeze(0).expand(num_entities, -1)
+        r_exp = r_emb.expand(num_entities, -1)
+        scores = model.distmult_score(h_emb, r_exp, entity_emb)
+        for nt in range(num_entities):
+            if nt != t and (h, r, nt) in all_true_triples:
+                scores[nt] = -1e9
+        auc_labels.append(1)
+        auc_scores.append(scores[t].item())
+        for _ in range(5):
+            neg_t = np.random.randint(0, num_entities)
+            attempts = 0
+            while (h, r, neg_t) in all_true_triples and attempts < 10:
+                neg_t = np.random.randint(0, num_entities)
+                attempts += 1
+            auc_labels.append(0)
+            auc_scores.append(scores[neg_t].item())
+
+fpr, tpr, _ = roc_curve(auc_labels, auc_scores)
+roc_auc = auc(fpr, tpr)
+
+fig, ax = plt.subplots(figsize=(7, 6))
+ax.plot(fpr, tpr, color='steelblue', linewidth=2.5,
+        label=f'ROC curve (AUC = {roc_auc:.4f})')
+ax.plot([0, 1], [0, 1], color='gray', linestyle='--',
+        alpha=0.6, label='Random classifier')
+ax.fill_between(fpr, tpr, alpha=0.2, color='steelblue')
+ax.set_xlim([-0.01, 1.0])
+ax.set_ylim([0.0, 1.05])
+ax.set_xlabel('False Positive Rate', fontsize=12)
+ax.set_ylabel('True Positive Rate', fontsize=12)
+ax.set_title('ROC Curve - GATv2 + DistMult on UMLS',
+             fontsize=13)
+ax.legend(loc='lower right', fontsize=11)
+ax.grid(True, alpha=0.3)
+plt.tight_layout()
+plt.savefig(f'{output_dir}/roc_curve.png',
+            dpi=150, bbox_inches='tight')
+plt.close()
+print(f"Saved roc_curve.png (AUC = {roc_auc:.4f})")
+
+
+print("\nCollecting false positives...")
+false_positives = []
+with torch.no_grad():
+    for idx in range(len(test_triples)):
+        h, r, true_t = test_triples[idx].tolist()
+        r_emb = model.relation_emb(torch.tensor([r], device=device))
+        h_emb = entity_emb[h].unsqueeze(0).expand(num_entities, -1)
+        r_exp = r_emb.expand(num_entities, -1)
+        scores = model.distmult_score(h_emb, r_exp, entity_emb)
+        for nt in range(num_entities):
+            if nt != true_t and (h, r, nt) in all_true_triples:
+                scores[nt] = -1e9
+        top1_entity = scores.argmax().item()
+        top1_score = scores[top1_entity].item()
+        true_rank = (scores >= scores[true_t]).sum().item()
+        if top1_entity == h:
+            continue
+        if top1_entity != true_t:
+            confidence = torch.sigmoid(torch.tensor(top1_score)).item()
+            if confidence > 0.3:
+                false_positives.append({
+                    'head': h, 'relation': r,
+                    'pred_tail': top1_entity, 'true_tail': true_t,
+                    'confidence': confidence, 'true_rank': true_rank,
+                })
+
+false_positives.sort(key=lambda x: x['confidence'], reverse=True)
+top_fps = false_positives[:20]
+print(f"Found {len(false_positives)} false positives, using top {len(top_fps)}.")
+
+# Encoder wrapper for explainer
+class GATv2Encoder(nn.Module):
+    def __init__(self, full_model):
+        super().__init__()
+        self.full_model = full_model
+
+    def forward(self, x, edge_index):
+        return self.full_model.encode(edge_index)
+
+
+encoder_wrapper = GATv2Encoder(model).to(device)
+encoder_wrapper.eval()
+dummy_x = torch.zeros(num_entities, 1).to(device)
+
+explainer = Explainer(
+    model=encoder_wrapper,
+    algorithm=GNNExplainer(epochs=200, lr=0.01),
+    explanation_type='model',
+    node_mask_type=None,
+    edge_mask_type='object',
+    model_config=dict(
+        mode='regression', task_level='node', return_type='raw'
+    ),
+)
+
+# Extract GATv2 attention
+model.eval()
+with torch.no_grad():
+    _ = model.encode(edge_index, return_attention=True)
+    attn_ei, attn_vals = model.attention_weights
+gatv2_attention = attn_vals.mean(dim=-1).cpu()
+
+print("\nComputing per-FP explainability metrics...")
+print(f"{'FP':>3} | {'Fid+':>7} | {'Fid-':>9} | {'Sparsity':>9} | "
+      f"{'Spearman':>9}")
+print("-" * 50)
+
+fp_explanations = []
+TOP_K = 8
+
+for i, fp in enumerate(top_fps):
+    h = fp['head']
+    r = fp['relation']
+    pred_t = fp['pred_tail']
+
+    try:
+        # Run explainer
+        exp = explainer(x=dummy_x, edge_index=edge_index, index=h)
+        edge_mask = exp.edge_mask.detach().cpu()
+        min_len = min(len(edge_mask), len(gatv2_attention))
+        edge_mask = edge_mask[:min_len]
+        gatv2_attn = gatv2_attention[:min_len]
+
+        # Select top-K edges
+        top_k_idx = edge_mask.argsort(descending=True)[:TOP_K]
+        topk_mask = torch.zeros_like(edge_mask, dtype=torch.bool)
+        topk_mask[top_k_idx] = True
+
+        # Per-FP Spearman across the full edge mask
+        if gatv2_attn.std().item() > 1e-6 and edge_mask.std().item() > 1e-6:
+            corr, _ = spearmanr(edge_mask.numpy(), gatv2_attn.numpy())
+            if np.isnan(corr):
+                corr = 0.0
+        else:
+            corr = 0.0
+
+        # Fidelity+ - remove important edges
+        keep_edges_fp = edge_index[:, ~topk_mask.to(device)]
+        with torch.no_grad():
+            orig_score = model(
+                edge_index,
+                torch.tensor([h], device=device),
+                torch.tensor([r], device=device),
+                torch.tensor([pred_t], device=device)
+            ).item()
+            if keep_edges_fp.shape[1] > 0:
+                reduced_score = model(
+                    keep_edges_fp,
+                    torch.tensor([h], device=device),
+                    torch.tensor([r], device=device),
+                    torch.tensor([pred_t], device=device)
+                ).item()
+            else:
+                reduced_score = 0.0
+        fidelity_plus = orig_score - reduced_score
+
+        # Fidelity- - keep only important edges
+        important_edges = edge_index[:, topk_mask.to(device)]
+        with torch.no_grad():
+            if important_edges.shape[1] > 0:
+                kept_score = model(
+                    important_edges,
+                    torch.tensor([h], device=device),
+                    torch.tensor([r], device=device),
+                    torch.tensor([pred_t], device=device)
+                ).item()
+            else:
+                kept_score = 0.0
+        fidelity_minus = orig_score - kept_score
+
+        sparsity_val = 1 - (TOP_K / len(edge_mask))
+
+        fp['edge_mask'] = edge_mask
+        fp['gatv2_attn'] = gatv2_attn
+        fp['fidelity_plus'] = fidelity_plus
+        fp['fidelity_minus'] = fidelity_minus
+        fp['sparsity'] = sparsity_val
+        fp['spearman'] = corr
+
+        fp_explanations.append(fp)
+
+        print(f"{i+1:>3} | {fidelity_plus:>7.3f} | {fidelity_minus:>9.3f} | "
+              f"{sparsity_val:>9.4f} | {corr:>9.4f}")
+
+    except Exception as e:
+        print(f"Skipped FP {i}: {e}")
+        continue
+
+print(f"\nSuccessfully processed {len(fp_explanations)} FPs.")
+
+
+print("\nComputing stability (this takes a minute)...")
+stability_scores = []
+
+for i, fp in enumerate(fp_explanations[:10]):
+    h = fp['head']
+    original_mask = fp['edge_mask']
+    diffs = []
+    for trial in range(3):
+        noise_src = torch.randint(0, num_entities, (2,)).to(device)
+        noise_dst = torch.randint(0, num_entities, (2,)).to(device)
+        noise_edges = torch.stack([noise_src, noise_dst], dim=0)
+        noisy_edge_index = torch.cat([edge_index, noise_edges], dim=1)
+        try:
+            noisy_exp = explainer(
+                x=dummy_x, edge_index=noisy_edge_index, index=h
+            )
+            noisy_mask = noisy_exp.edge_mask.detach().cpu()
+            common_len = min(len(original_mask), len(noisy_mask))
+            diff = torch.abs(
+                original_mask[:common_len] - noisy_mask[:common_len]
+            ).mean().item()
+            diffs.append(diff)
+        except Exception:
+            continue
+    if diffs:
+        stability_scores.append(np.mean(diffs))
+
+mean_stability = np.mean(stability_scores) if stability_scores else 0.0
+print(f"Mean Stability: {mean_stability:.4f}")
+
+
+print("\nSaving CSVs...")
+
+per_fp_df = pd.DataFrame([{
+    'fp_index': i + 1,
+    'head': id_to_entity.get(fp['head'], str(fp['head'])),
+    'relation': id_to_relation.get(fp['relation'], str(fp['relation'])),
+    'pred_tail': id_to_entity.get(fp['pred_tail'], str(fp['pred_tail'])),
+    'true_tail': id_to_entity.get(fp['true_tail'], str(fp['true_tail'])),
+    'confidence': fp['confidence'],
+    'true_rank': fp['true_rank'],
+    'fidelity_plus': fp['fidelity_plus'],
+    'fidelity_minus': fp['fidelity_minus'],
+    'sparsity': fp['sparsity'],
+    'spearman': fp['spearman'],
+} for i, fp in enumerate(fp_explanations)])
+per_fp_df.to_csv(f'{output_dir}/explainer_metrics_per_fp.csv', index=False)
+print(f"Saved: {output_dir}/explainer_metrics_per_fp.csv")
+
+if fp_explanations:
+    fid_plus = [fp['fidelity_plus'] for fp in fp_explanations]
+    fid_minus = [fp['fidelity_minus'] for fp in fp_explanations]
+    sparsity = [fp['sparsity'] for fp in fp_explanations]
+    spearman = [fp['spearman'] for fp in fp_explanations
+                if not np.isnan(fp['spearman'])]
+
+    summary_df = pd.DataFrame({
+        'Metric': ['Mean Fidelity+', 'Mean Fidelity-',
+                   'Mean Sparsity', 'Mean Stability', 'Mean Spearman',
+                   'Number of FPs analysed'],
+        'Value': [
+            np.mean(fid_plus),
+            np.mean(fid_minus),
+            np.mean(sparsity),
+            mean_stability,
+            np.mean(spearman) if spearman else 0.0,
+            len(fp_explanations)
+        ]
+    })
+    summary_df.to_csv(f'{output_dir}/explainer_metrics_summary.csv', index=False)
+    print(f"Saved: {output_dir}/explainer_metrics_summary.csv")
+
+
+print("\nCreating side-by-side comparison grid...")
+
+n_show = min(6, len(fp_explanations))
+fig, axes = plt.subplots(n_show, 1, figsize=(14, 3.2 * n_show))
+if n_show == 1:
+    axes = [axes]
+
+for plot_i, fp in enumerate(fp_explanations[:n_show]):
+    ax = axes[plot_i]
+    edge_mask = fp['edge_mask']
+    gatv2_attn = fp['gatv2_attn']
+
+    top_idx = edge_mask.argsort(descending=True)[:TOP_K]
+    exp_vals = edge_mask[top_idx].numpy()
+    attn_vals = gatv2_attn[top_idx].numpy()
+
+    if attn_vals.max() > 0:
+        attn_vals_norm = attn_vals / attn_vals.max()
+    else:
+        attn_vals_norm = attn_vals
+    if exp_vals.max() > 0:
+        exp_vals_norm = exp_vals / exp_vals.max()
+    else:
+        exp_vals_norm = exp_vals
+
+    labels = []
+    for eidx in top_idx.numpy():
+        src = edge_index[0, eidx].item()
+        dst = edge_index[1, eidx].item()
+        rt = edge_type[eidx].item()
+        src_name = id_to_entity.get(src, str(src))[:12]
+        dst_name = id_to_entity.get(dst, str(dst))[:12]
+        if rt >= num_relations:
+            rel_name = id_to_relation.get(rt - num_relations, "?")[:10] + "$^{-1}$"
+        else:
+            rel_name = id_to_relation.get(rt, "?")[:10]
+        labels.append(f"{src_name}\n{rel_name}\n{dst_name}")
+
+    x_pos = np.arange(TOP_K)
+    width = 0.38
+
+    ax.bar(x_pos - width/2, exp_vals_norm, width,
+           label='GNN Explainer',
+           color='#3a7bb0', alpha=0.88,
+           edgecolor='black', linewidth=0.5)
+    ax.bar(x_pos + width/2, attn_vals_norm, width,
+           label='GATv2 Attention',
+           color='#e67c34', alpha=0.88,
+           edgecolor='black', linewidth=0.5)
+
+    ax.set_xticks(x_pos)
+    ax.set_xticklabels(labels, fontsize=7.5)
+    ax.set_ylim(0, 1.15)
+    ax.set_ylabel('Importance (normalised)', fontsize=10)
+
+    h_name = id_to_entity.get(fp['head'], str(fp['head']))
+    r_name = id_to_relation.get(fp['relation'], str(fp['relation']))
+    p_name = id_to_entity.get(fp['pred_tail'], str(fp['pred_tail']))
+    t_name = id_to_entity.get(fp['true_tail'], str(fp['true_tail']))
+
+    ax.set_title(
+        f"FP #{plot_i+1}: ({h_name}, {r_name}, {p_name}) "
+        f"- TRUE tail: {t_name}\n"
+        f"Confidence = {fp['confidence']:.3f}  |  "
+        f"Fidelity+ = {fp['fidelity_plus']:.3f}  |  "
+        f"Spearman $\\rho$ = {fp['spearman']:.3f}",
+        fontsize=10
+    )
+    ax.legend(fontsize=9, loc='upper right')
+    ax.grid(True, alpha=0.3, axis='y')
+
+plt.tight_layout()
+plt.savefig(f'{output_dir}/fp_comparison_grid.png',
+            dpi=150, bbox_inches='tight')
+plt.close()
+print("Saved fp_comparison_grid.png")
+
+
+print("\nCreating scatter plot...")
+
+all_exp = []
+all_attn = []
+for fp in fp_explanations:
+    mask = fp['edge_mask'].numpy()
+    attn = fp['gatv2_attn'].numpy()
+    top30 = mask.argsort()[-30:][::-1]
+    all_exp.extend(mask[top30].tolist())
+    all_attn.extend(attn[top30].tolist())
+
+all_exp = np.array(all_exp)
+all_attn = np.array(all_attn)
+if all_attn.max() > 0:
+    all_attn_norm = all_attn / all_attn.max()
+else:
+    all_attn_norm = all_attn
+if all_exp.max() > 0:
+    all_exp_norm = all_exp / all_exp.max()
+else:
+    all_exp_norm = all_exp
+
+fig, ax = plt.subplots(figsize=(7, 6))
+ax.scatter(all_exp_norm, all_attn_norm,
+           alpha=0.5, s=35, color='steelblue',
+           edgecolor='black', linewidth=0.4)
+ax.plot([0, 1], [0, 1], color='red', linestyle='--',
+        alpha=0.7, linewidth=1.5,
+        label='Perfect agreement')
+
+global_rho, _ = spearmanr(all_exp, all_attn)
+ax.set_xlabel('GNN Explainer mask (normalised)', fontsize=12)
+ax.set_ylabel('GATv2 Attention (normalised)', fontsize=12)
+ax.set_title(f'Explainer vs Attention across all {len(fp_explanations)} FPs\n'
+             f'Global Spearman $\\rho$ = {global_rho:.3f}',
+             fontsize=12)
+ax.set_xlim(-0.05, 1.05)
+ax.set_ylim(-0.05, 1.05)
+ax.legend(fontsize=11)
+ax.grid(True, alpha=0.3)
+plt.tight_layout()
+plt.savefig(f'{output_dir}/fp_attention_vs_explainer_scatter.png',
+            dpi=150, bbox_inches='tight')
+plt.close()
+print(f"Saved scatter (global Spearman = {global_rho:.4f})")
+
+
+print("\n" + "="*60)
+print("EXPLAINABILITY METRICS SUMMARY - 20 FPs")
+print("="*60)
+
+if fp_explanations:
+    print(f"\n{'Metric':<35} {'Value':>10}")
+    print("-" * 47)
+    print(f"{'Mean Fidelity+':<35} {np.mean(fid_plus):>10.4f}")
+    print(f"{'Mean Fidelity-':<35} {np.mean(fid_minus):>10.4f}")
+    print(f"{'Mean Sparsity':<35} {np.mean(sparsity):>10.4f}")
+    print(f"{'Mean Stability':<35} {mean_stability:>10.4f}")
+    print(f"{'Mean Spearman (per-FP)':<35} "
+          f"{np.mean(spearman) if spearman else 0.0:>10.4f}")
+    print(f"{'Global Spearman (top-30 pooled)':<35} {global_rho:>10.4f}")
+    print(f"{'Total FPs analysed':<35} {len(fp_explanations):>10}")
+
+print(f"\nAll outputs saved to {output_dir}/")
