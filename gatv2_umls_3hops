@@ -1,0 +1,707 @@
+
+
+import os
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib
+matplotlib.use('Agg')
+from torch_geometric.nn import GATv2Conv
+from torch_geometric.explain import Explainer, GNNExplainer
+from pykeen.datasets import UMLS
+from scipy.stats import spearmanr
+from sklearn.metrics import roc_auc_score
+import warnings
+warnings.filterwarnings('ignore')
+
+torch.manual_seed(42)
+np.random.seed(42)
+
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+print(f"Using device: {device}")
+
+
+print("\n" + "="*60)
+print("LOADING UMLS DATASET (3-hop GATv2)")
+print("="*60)
+
+dataset = UMLS()
+train_triples = dataset.training.mapped_triples
+val_triples   = dataset.validation.mapped_triples
+test_triples  = dataset.testing.mapped_triples
+num_entities  = dataset.num_entities
+num_relations = dataset.num_relations
+
+print(f"Entities:      {num_entities}")
+print(f"Relations:     {num_relations}")
+print(f"Train triples: {len(train_triples)}")
+print(f"Val triples:   {len(val_triples)}")
+print(f"Test triples:  {len(test_triples)}")
+
+entity_to_id   = dataset.training.entity_to_id
+relation_to_id = dataset.training.relation_to_id
+id_to_entity   = {v: k for k, v in entity_to_id.items()}
+id_to_relation = {v: k for k, v in relation_to_id.items()}
+
+# Inverse relations
+heads     = train_triples[:, 0]
+relations = train_triples[:, 1]
+tails     = train_triples[:, 2]
+
+fwd_src = heads
+fwd_dst = tails
+fwd_rel = relations
+inv_src = tails
+inv_dst = heads
+inv_rel = relations + num_relations
+
+edge_index = torch.stack([
+    torch.cat([fwd_src, inv_src]),
+    torch.cat([fwd_dst, inv_dst])
+], dim=0).to(device)
+edge_type = torch.cat([fwd_rel, inv_rel]).to(device)
+total_relations = num_relations * 2
+
+print(f"\nEdge index shape (with inverses): {edge_index.shape}")
+
+all_true_triples = set()
+for split in [train_triples, val_triples, test_triples]:
+    for h, r, t in split.tolist():
+        all_true_triples.add((h, r, t))
+
+
+class GATv2DistMultLinkPredictor(nn.Module):
+    """GATv2 with 3 layers (3-hop) + DistMult decoder"""
+    def __init__(self, num_entities, num_relations,
+                 emb_dim=200, hidden_dim=200,
+                 heads=4, dropout=0.3):
+        super().__init__()
+        self.dropout = dropout
+        self.emb_dim = emb_dim
+
+        self.entity_emb = nn.Embedding(num_entities, emb_dim)
+        nn.init.xavier_uniform_(self.entity_emb.weight)
+
+        self.relation_emb = nn.Embedding(num_relations, emb_dim)
+        nn.init.xavier_uniform_(self.relation_emb.weight)
+
+        # 3 GATv2 layers
+        self.conv1 = GATv2Conv(
+            in_channels=emb_dim,
+            out_channels=hidden_dim // heads,
+            heads=heads,
+            dropout=dropout,
+            concat=True,
+            add_self_loops=True
+        )
+        self.conv2 = GATv2Conv(
+            in_channels=hidden_dim,
+            out_channels=hidden_dim // heads,
+            heads=heads,
+            dropout=dropout,
+            concat=True,
+            add_self_loops=True
+        )
+        self.conv3 = GATv2Conv(
+            in_channels=hidden_dim,
+            out_channels=emb_dim,
+            heads=1,
+            dropout=dropout,
+            concat=False,
+            add_self_loops=True
+        )
+
+        self.bn1 = nn.BatchNorm1d(hidden_dim)
+        self.bn2 = nn.BatchNorm1d(hidden_dim)
+        self.bn3 = nn.BatchNorm1d(emb_dim)
+        self.attention_weights = None
+
+    def encode(self, edge_index, return_attention=False):
+        x = self.entity_emb.weight
+
+        if return_attention:
+            x, (edge_idx_out, attn) = self.conv1(
+                x, edge_index, return_attention_weights=True
+            )
+            self.attention_weights = (edge_idx_out, attn)
+        else:
+            x = self.conv1(x, edge_index)
+        x = self.bn1(x)
+        x = F.elu(x)
+        x = F.dropout(x, p=self.dropout, training=self.training)
+
+        x = self.conv2(x, edge_index)
+        x = self.bn2(x)
+        x = F.elu(x)
+        x = F.dropout(x, p=self.dropout, training=self.training)
+
+        x = self.conv3(x, edge_index)
+        x = self.bn3(x)
+        return x
+
+    def distmult_score(self, h_emb, r_emb, t_emb):
+        return (h_emb * r_emb * t_emb).sum(dim=-1)
+
+    def forward(self, edge_index, head_idx, rel_idx, tail_idx):
+        entity_emb = self.encode(edge_index)
+        h_emb = entity_emb[head_idx]
+        t_emb = entity_emb[tail_idx]
+        r_emb = self.relation_emb(rel_idx)
+        return self.distmult_score(h_emb, r_emb, t_emb)
+
+
+model = GATv2DistMultLinkPredictor(
+    num_entities=num_entities,
+    num_relations=num_relations,
+    emb_dim=200,
+    hidden_dim=200,
+    heads=4,
+    dropout=0.3
+).to(device)
+
+print(f"\nModel parameters: "
+      f"{sum(p.numel() for p in model.parameters()):,}")
+
+
+def negative_sampling(pos_triples, num_entities,
+                      all_true_triples, neg_ratio=50):
+    neg_triples = []
+    for h, r, t in pos_triples.tolist():
+        for _ in range(neg_ratio):
+            attempts = 0
+            while attempts < 20:
+                if np.random.random() < 0.5:
+                    neg_h = np.random.randint(0, num_entities)
+                    if (neg_h, r, t) not in all_true_triples and neg_h != h:
+                        neg_triples.append([neg_h, r, t])
+                        break
+                else:
+                    neg_t = np.random.randint(0, num_entities)
+                    if (h, r, neg_t) not in all_true_triples and neg_t != t:
+                        neg_triples.append([h, r, neg_t])
+                        break
+                attempts += 1
+    return torch.tensor(neg_triples, dtype=torch.long)
+
+def compute_mrr(model, triples, edge_index,
+                num_entities, all_true_triples, device,
+                max_samples=400):
+    model.eval()
+    entity_emb = model.encode(edge_index)
+    mrr_total = 0.0
+    hits5 = hits10 = hits15 = 0
+    n = min(len(triples), max_samples)
+    sample_idx = np.random.choice(len(triples), n, replace=False)
+
+    with torch.no_grad():
+        for idx in sample_idx:
+            h, r, t = triples[idx].tolist()
+            r_emb = model.relation_emb(torch.tensor([r], device=device))
+            h_emb = entity_emb[h].unsqueeze(0).expand(num_entities, -1)
+            r_exp = r_emb.expand(num_entities, -1)
+            scores = model.distmult_score(h_emb, r_exp, entity_emb)
+            for nt in range(num_entities):
+                if nt != t and (h, r, nt) in all_true_triples:
+                    scores[nt] = -1e9
+            rank = (scores >= scores[t]).sum().item()
+            mrr_total += 1.0 / rank
+            if rank <= 5: hits5 += 1
+            if rank <= 10: hits10 += 1
+            if rank <= 15: hits15 += 1
+    return (mrr_total/n, hits5/n, hits10/n, hits15/n)
+
+print("\n" + "="*60)
+print("TRAINING GATv2 (3 hops) + DistMult")
+print("="*60)
+
+optimizer = torch.optim.Adam(model.parameters(), lr=0.001, weight_decay=1e-5)
+scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+    optimizer, patience=20, factor=0.5
+)
+
+best_val_mrr = 0.0
+best_model_state = None
+train_losses = []
+val_mrrs = []
+EPOCHS = 800
+PATIENCE_CHECKS = 12
+patience_count = 0
+
+print(f"Hyperparams: lr=0.001, wd=1e-5, dropout=0.3, "
+      f"heads=4, emb=200, neg_ratio=50, 3-hop")
+print(f"{'Epoch':>6} | {'Loss':>8} | {'Val MRR':>8} | "
+      f"{'H@5':>6} | {'H@10':>7} | {'H@15':>7}")
+print("-" * 55)
+
+train_triples_dev = train_triples.to(device)
+
+for epoch in range(1, EPOCHS + 1):
+    model.train()
+    neg_triples = negative_sampling(
+        train_triples, num_entities, all_true_triples, neg_ratio=50
+    ).to(device)
+
+    pos_h = train_triples_dev[:, 0]
+    pos_r = train_triples_dev[:, 1]
+    pos_t = train_triples_dev[:, 2]
+    neg_h = neg_triples[:, 0]
+    neg_r = neg_triples[:, 1]
+    neg_t = neg_triples[:, 2]
+
+    all_h = torch.cat([pos_h, neg_h])
+    all_r = torch.cat([pos_r, neg_r])
+    all_t = torch.cat([pos_t, neg_t])
+    labels = torch.cat([
+        torch.ones(len(pos_h)),
+        torch.zeros(len(neg_h))
+    ]).to(device)
+
+    optimizer.zero_grad()
+    raw_scores = model(edge_index, all_h, all_r, all_t)
+    scores = torch.sigmoid(raw_scores)
+    loss = F.binary_cross_entropy(scores, labels)
+    loss.backward()
+    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    optimizer.step()
+    train_losses.append(loss.item())
+
+    if epoch % 10 == 0:
+        val_mrr, h5, h10, h15 = compute_mrr(
+            model, val_triples, edge_index,
+            num_entities, all_true_triples, device, max_samples=400
+        )
+        val_mrrs.append(val_mrr)
+        scheduler.step(1 - val_mrr)
+
+        print(f"{epoch:>6} | {loss.item():>8.4f} | "
+              f"{val_mrr:>8.4f} | {h5:>6.3f} | "
+              f"{h10:>7.3f} | {h15:>7.3f}")
+
+        if val_mrr > best_val_mrr:
+            best_val_mrr = val_mrr
+            best_model_state = {
+                k: v.clone() for k, v in model.state_dict().items()
+            }
+            patience_count = 0
+        else:
+            patience_count += 1
+            if patience_count >= PATIENCE_CHECKS:
+                print(f"\nEarly stopping at epoch {epoch}")
+                break
+
+model.load_state_dict(best_model_state)
+print(f"\nBest Val MRR: {best_val_mrr:.4f}")
+
+
+print("\n" + "="*60)
+print("EVALUATING ON TEST SET")
+print("="*60)
+
+model.eval()
+entity_emb = model.encode(edge_index)
+mrr_total = mr_total = 0.0
+hits5 = hits10 = hits15 = 0
+auc_labels = []
+auc_scores = []
+
+with torch.no_grad():
+    for idx in range(len(test_triples)):
+        h, r, t = test_triples[idx].tolist()
+        r_emb = model.relation_emb(torch.tensor([r], device=device))
+        h_emb = entity_emb[h].unsqueeze(0).expand(num_entities, -1)
+        r_exp = r_emb.expand(num_entities, -1)
+        scores = model.distmult_score(h_emb, r_exp, entity_emb)
+        for nt in range(num_entities):
+            if nt != t and (h, r, nt) in all_true_triples:
+                scores[nt] = -1e9
+        rank = (scores >= scores[t]).sum().item()
+        mrr_total += 1.0 / rank
+        mr_total += rank
+        if rank <= 5: hits5 += 1
+        if rank <= 10: hits10 += 1
+        if rank <= 15: hits15 += 1
+        true_score = scores[t].item()
+        auc_labels.append(1)
+        auc_scores.append(true_score)
+        for _ in range(5):
+            neg_t = np.random.randint(0, num_entities)
+            attempts = 0
+            while (h, r, neg_t) in all_true_triples and attempts < 10:
+                neg_t = np.random.randint(0, num_entities)
+                attempts += 1
+            auc_labels.append(0)
+            auc_scores.append(scores[neg_t].item())
+
+n_test = len(test_triples)
+MRR = mrr_total / n_test
+MR = mr_total / n_test
+H5 = hits5 / n_test
+H10 = hits10 / n_test
+H15 = hits15 / n_test
+AUC = roc_auc_score(auc_labels, auc_scores)
+
+print(f"\n{'Metric':<12} {'GATv2+DistMult (3-hop)':>22}")
+print("-" * 35)
+print(f"{'MRR':<12} {MRR:>22.4f}")
+print(f"{'MR':<12} {MR:>22.2f}")
+print(f"{'Hits@5':<12} {H5:>22.4f}")
+print(f"{'Hits@10':<12} {H10:>22.4f}")
+print(f"{'Hits@15':<12} {H15:>22.4f}")
+print(f"{'AUC':<12} {AUC:>22.4f}")
+
+print("\n" + "="*60)
+print("COLLECTING FALSE POSITIVES")
+print("="*60)
+
+model.eval()
+entity_emb = model.encode(edge_index)
+false_positives = []
+
+with torch.no_grad():
+    for idx in range(len(test_triples)):
+        h, r, true_t = test_triples[idx].tolist()
+        r_emb = model.relation_emb(torch.tensor([r], device=device))
+        h_emb = entity_emb[h].unsqueeze(0).expand(num_entities, -1)
+        r_exp = r_emb.expand(num_entities, -1)
+        scores = model.distmult_score(h_emb, r_exp, entity_emb)
+        for nt in range(num_entities):
+            if nt != true_t and (h, r, nt) in all_true_triples:
+                scores[nt] = -1e9
+        top1_entity = scores.argmax().item()
+        top1_score = scores[top1_entity].item()
+        true_rank = (scores >= scores[true_t]).sum().item()
+        if top1_entity == h:
+            continue
+        if top1_entity != true_t:
+            confidence = torch.sigmoid(torch.tensor(top1_score)).item()
+            if confidence > 0.3:
+                false_positives.append({
+                    'head': h, 'relation': r,
+                    'pred_tail': top1_entity, 'true_tail': true_t,
+                    'confidence': confidence, 'true_rank': true_rank,
+                    'test_idx': idx
+                })
+
+false_positives.sort(key=lambda x: x['confidence'], reverse=True)
+top_fps = false_positives[:20]
+print(f"Total FPs found:  {len(false_positives)}")
+print(f"Top FPs selected: {len(top_fps)}")
+
+print(f"\nTop 5 false positives:")
+print("-" * 80)
+for i, fp in enumerate(top_fps[:5]):
+    h_name = id_to_entity.get(fp['head'], f"ent_{fp['head']}")
+    r_name = id_to_relation.get(fp['relation'], f"rel_{fp['relation']}")
+    p_name = id_to_entity.get(fp['pred_tail'], f"ent_{fp['pred_tail']}")
+    t_name = id_to_entity.get(fp['true_tail'], f"ent_{fp['true_tail']}")
+    print(f"  #{i+1}")
+    print(f"  Predicted : ({h_name}, {r_name}, {p_name})")
+    print(f"  True tail : {t_name}")
+    print(f"  Confidence: {fp['confidence']:.4f}   "
+          f"True rank: {fp['true_rank']}")
+    print()
+
+print("\n" + "="*60)
+print("RUNNING GNN EXPLAINER ON FALSE POSITIVES")
+print("="*60)
+
+class GATv2Encoder(nn.Module):
+    def __init__(self, full_model):
+        super().__init__()
+        self.full_model = full_model
+
+    def forward(self, x, edge_index):
+        return self.full_model.encode(edge_index)
+
+
+encoder_wrapper = GATv2Encoder(model).to(device)
+encoder_wrapper.eval()
+dummy_x = torch.zeros(num_entities, 1).to(device)
+
+explainer = Explainer(
+    model=encoder_wrapper,
+    algorithm=GNNExplainer(epochs=200, lr=0.01),
+    explanation_type='model',
+    node_mask_type=None,
+    edge_mask_type='object',
+    model_config=dict(mode='regression', task_level='node', return_type='raw'),
+)
+
+print("\nExtracting GATv2 attention weights...")
+model.eval()
+with torch.no_grad():
+    _ = model.encode(edge_index, return_attention=True)
+    attn_edge_index, attn_values = model.attention_weights
+gatv2_attention_full = attn_values.mean(dim=-1).cpu()
+print(f"Attention extracted. Shape: {gatv2_attention_full.shape}")
+
+fp_results = []
+col_w = 44
+
+print(f"\nProcessing {len(top_fps)} false positives...\n")
+
+for i, fp in enumerate(top_fps):
+    h = fp['head']
+    r = fp['relation']
+    pred_t = fp['pred_tail']
+    true_t = fp['true_tail']
+
+    try:
+        explanation = explainer(x=dummy_x, edge_index=edge_index, index=h)
+        edge_mask = explanation.edge_mask.detach().cpu()
+        min_len = min(len(edge_mask), len(gatv2_attention_full))
+        edge_mask = edge_mask[:min_len]
+        gatv2_attn = gatv2_attention_full[:min_len]
+
+        TOP_K = 8
+        top_k_idx = edge_mask.argsort(descending=True)[:TOP_K]
+        topk_mask = torch.zeros_like(edge_mask, dtype=torch.bool)
+        topk_mask[top_k_idx] = True
+
+        if gatv2_attn.std().item() > 1e-6 and edge_mask.std().item() > 1e-6:
+            corr, _ = spearmanr(edge_mask.numpy(), gatv2_attn.numpy())
+            if np.isnan(corr):
+                corr = 0.0
+        else:
+            corr = 0.0
+
+        keep_edges_fp = edge_index[:, ~topk_mask.to(device)]
+        with torch.no_grad():
+            orig_score = model(
+                edge_index,
+                torch.tensor([h], device=device),
+                torch.tensor([r], device=device),
+                torch.tensor([pred_t], device=device)
+            ).item()
+            if keep_edges_fp.shape[1] > 0:
+                reduced_score = model(
+                    keep_edges_fp,
+                    torch.tensor([h], device=device),
+                    torch.tensor([r], device=device),
+                    torch.tensor([pred_t], device=device)
+                ).item()
+            else:
+                reduced_score = 0.0
+        fidelity_plus = orig_score - reduced_score
+
+        important_edges = edge_index[:, topk_mask.to(device)]
+        with torch.no_grad():
+            if important_edges.shape[1] > 0:
+                kept_score = model(
+                    important_edges,
+                    torch.tensor([h], device=device),
+                    torch.tensor([r], device=device),
+                    torch.tensor([pred_t], device=device)
+                ).item()
+            else:
+                kept_score = 0.0
+        fidelity_minus = orig_score - kept_score
+        sparsity_val = 1 - (TOP_K / len(edge_mask))
+
+        h_name = id_to_entity.get(h, f"ent_{h}")
+        r_name = id_to_relation.get(r, f"rel_{r}")
+        p_name = id_to_entity.get(pred_t, f"ent_{pred_t}")
+        t_name = id_to_entity.get(true_t, f"ent_{true_t}")
+
+        print("-" * 70)
+        print(f"  False positive #{i+1}")
+        print(f"  Prediction : ({h_name}, {r_name}, {p_name})")
+        print(f"  True label : FALSE | True tail: {t_name}")
+        print(f"  Confidence : {fp['confidence']:.4f}")
+        print("-" * 70)
+
+        print(f"\n  {'Edge (top 8 by explainer)':<{col_w}} "
+              f"{'Explainer':>10}  {'Attention':>10}")
+        print(f"  {'-'*38:<{col_w}} {'-'*10}  {'-'*10}")
+
+        attn_max = gatv2_attn.max().item()
+        n_show = min(8, len(edge_mask))
+        for eidx_t in top_k_idx[:n_show]:
+            eidx = eidx_t.item()
+            src = edge_index[0, eidx].item()
+            dst = edge_index[1, eidx].item()
+            src_name = id_to_entity.get(src, str(src))
+            dst_name = id_to_entity.get(dst, str(dst))
+            if eidx < len(edge_type):
+                rt = edge_type[eidx].item()
+                if rt >= num_relations:
+                    rel_name = id_to_relation.get(rt - num_relations, "?") + "_inv"
+                else:
+                    rel_name = id_to_relation.get(rt, "?")
+            else:
+                rel_name = "?"
+            exp_val = edge_mask[eidx].item()
+            attn_raw = gatv2_attn[eidx].item()
+            attn_norm = attn_raw / attn_max if attn_max > 0 else 0.0
+            edge_str = f"{src_name} -> {rel_name} -> {dst_name}"
+            if len(edge_str) > 40:
+                edge_str = edge_str[:37] + "..."
+            print(f"  {edge_str:<{col_w}} "
+                  f"{exp_val:>10.3f}  {attn_norm:>10.3f}")
+
+        print(f"\n  Fidelity+   : {fidelity_plus:.4f}")
+        print(f"  Fidelity-   : {fidelity_minus:.4f}")
+        print(f"  Sparsity    : {sparsity_val:.4f}")
+        print(f"  Spearman r  : {corr:.4f}\n")
+
+        fp['edge_mask'] = edge_mask
+        fp['gatv2_attn'] = gatv2_attn
+        fp['spearman_corr'] = corr
+        fp['fidelity_plus'] = fidelity_plus
+        fp['fidelity_minus'] = fidelity_minus
+        fp['n_important'] = TOP_K
+        fp['sparsity'] = sparsity_val
+        fp_results.append(fp)
+
+        if (i + 1) % 5 == 0:
+            print(f"  Processed {i+1}/{len(top_fps)}\n")
+
+    except Exception as e:
+        print(f"  Skipping FP {i}: {e}")
+        continue
+
+print(f"\nSuccessfully explained: {len(fp_results)} FPs")
+
+print("\n" + "="*60)
+print("STABILITY ANALYSIS")
+print("="*60)
+
+stability_scores = []
+print("\nMeasuring explanation stability...")
+
+for i, fp in enumerate(fp_results[:10]):
+    h = fp['head']
+    original_mask = fp['edge_mask']
+    diffs = []
+    for trial in range(3):
+        noise_src = torch.randint(0, num_entities, (2,)).to(device)
+        noise_dst = torch.randint(0, num_entities, (2,)).to(device)
+        noise_edges = torch.stack([noise_src, noise_dst], dim=0)
+        noisy_edge_index = torch.cat([edge_index, noise_edges], dim=1)
+        try:
+            noisy_exp = explainer(x=dummy_x, edge_index=noisy_edge_index, index=h)
+            noisy_mask = noisy_exp.edge_mask.detach().cpu()
+            common_len = min(len(original_mask), len(noisy_mask))
+            diff = torch.abs(
+                original_mask[:common_len] - noisy_mask[:common_len]
+            ).mean().item()
+            diffs.append(diff)
+        except Exception:
+            continue
+    if diffs:
+        stability_scores.append(np.mean(diffs))
+
+mean_stability = np.mean(stability_scores) if stability_scores else 0.0
+print(f"\nMean Stability: {mean_stability:.4f}")
+
+
+print("\n" + "="*60)
+print("GNN EXPLAINER EVALUATION METRICS")
+print("="*60)
+
+if fp_results:
+    fid_plus = [fp['fidelity_plus'] for fp in fp_results]
+    fid_minus = [fp['fidelity_minus'] for fp in fp_results]
+    sparsity = [fp['sparsity'] for fp in fp_results]
+    spearman = [fp['spearman_corr'] for fp in fp_results
+                if not np.isnan(fp['spearman_corr'])]
+
+    print(f"\n{'Metric':<35} {'Value':>10}")
+    print("-" * 47)
+    print(f"{'Mean Fidelity+':<35} {np.mean(fid_plus):>10.4f}")
+    print(f"{'Mean Fidelity-':<35} {np.mean(fid_minus):>10.4f}")
+    print(f"{'Mean Sparsity':<35} {np.mean(sparsity):>10.4f}")
+    print(f"{'Mean Stability':<35} {mean_stability:>10.4f}")
+    print(f"{'Mean Spearman':<35} "
+          f"{np.mean(spearman) if spearman else 0.0:>10.4f}")
+    print(f"{'Total FPs analysed':<35} {len(fp_results):>10}")
+
+
+print("\n" + "="*60)
+print("SAVING RESULTS")
+print("="*60)
+
+os.makedirs('results', exist_ok=True)
+
+metrics_df = pd.DataFrame({
+    'Metric': ['MRR','MR','Hits@5','Hits@10','Hits@15','AUC'],
+    'GATv2_DistMult_3hop': [MRR, MR, H5, H10, H15, AUC]
+})
+metrics_df.to_csv('results/umls_metrics.csv', index=False)
+print("Saved: results/umls_metrics.csv")
+
+if fp_results:
+    explainer_metrics_df = pd.DataFrame({
+        'Metric': ['Mean Fidelity+','Mean Fidelity-','Mean Sparsity',
+                   'Mean Stability','Mean Spearman'],
+        'Value': [np.mean(fid_plus), np.mean(fid_minus), np.mean(sparsity),
+                  mean_stability, np.mean(spearman) if spearman else 0.0]
+    })
+    explainer_metrics_df.to_csv('results/explainer_metrics.csv', index=False)
+    print("Saved: results/explainer_metrics.csv")
+
+    fp_df = pd.DataFrame([{
+        'head': id_to_entity.get(fp['head'], str(fp['head'])),
+        'relation': id_to_relation.get(fp['relation'], str(fp['relation'])),
+        'pred_tail': id_to_entity.get(fp['pred_tail'], str(fp['pred_tail'])),
+        'true_tail': id_to_entity.get(fp['true_tail'], str(fp['true_tail'])),
+        'confidence': fp['confidence'],
+        'true_rank': fp['true_rank'],
+        'fidelity+': fp.get('fidelity_plus', 0),
+        'fidelity-': fp.get('fidelity_minus', 0),
+        'sparsity': fp.get('sparsity', 0),
+        'spearman': fp.get('spearman_corr', 0),
+    } for fp in fp_results])
+    fp_df.to_csv('results/false_positives.csv', index=False)
+    print("Saved: results/false_positives.csv")
+
+torch.save(model.state_dict(), 'results/gatv2_umls_3hop.pt')
+print("Saved: results/gatv2_umls_3hop.pt")
+
+# Training curves
+fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+axes[0].plot(train_losses, alpha=0.7, color='steelblue')
+axes[0].set_xlabel('Epoch')
+axes[0].set_ylabel('BCE Loss')
+axes[0].set_title('Training Loss - GATv2 (3-hop) + DistMult on UMLS')
+axes[0].grid(True, alpha=0.3)
+
+if val_mrrs:
+    ep_x = [10 * i for i in range(1, len(val_mrrs)+1)]
+    axes[1].plot(ep_x, val_mrrs, color='darkorange', marker='o', markersize=4)
+    axes[1].set_xlabel('Epoch')
+    axes[1].set_ylabel('MRR')
+    axes[1].set_title('Validation MRR - UMLS (3-hop)')
+    axes[1].grid(True, alpha=0.3)
+
+plt.tight_layout()
+plt.savefig('results/training_curves.png', dpi=150, bbox_inches='tight')
+plt.close()
+print("Saved: results/training_curves.png")
+
+print("\n" + "="*60)
+print("FINAL RESULTS SUMMARY")
+print("="*60)
+print(f"\nLink Prediction - UMLS (GATv2 3-hop + DistMult)")
+print("-" * 30)
+print(f"  MRR      : {MRR:.4f}")
+print(f"  MR       : {MR:.2f}")
+print(f"  Hits@5   : {H5:.4f}")
+print(f"  Hits@10  : {H10:.4f}")
+print(f"  Hits@15  : {H15:.4f}")
+print(f"  AUC      : {AUC:.4f}")
+
+if fp_results:
+    print(f"\nExplainability - {len(fp_results)} FPs")
+    print("-" * 30)
+    print(f"  Fidelity+  : {np.mean(fid_plus):.4f}")
+    print(f"  Fidelity-  : {np.mean(fid_minus):.4f}")
+    print(f"  Sparsity   : {np.mean(sparsity):.4f}")
+    print(f"  Stability  : {mean_stability:.4f}")
+    print(f"  Spearman   : "
+          f"{np.mean(spearman) if spearman else 0.0:.4f}")
+
+print("\nAll done. Results saved in ./results/")
