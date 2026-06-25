@@ -1,0 +1,399 @@
+
+
+import os
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib
+matplotlib.use('Agg')
+from torch_geometric.nn import GATv2Conv
+from torch_geometric.explain import Explainer, GNNExplainer
+from pykeen.datasets import UMLS
+from scipy.stats import spearmanr
+from sklearn.metrics import roc_auc_score
+import warnings
+warnings.filterwarnings('ignore')
+
+torch.manual_seed(42)
+np.random.seed(42)
+
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+print(f"Using device: {device}")
+
+print("\n" + "="*60)
+print("LOADING UMLS DATASET (2-hop GATv2)")
+print("="*60)
+
+dataset = UMLS()
+train_triples = dataset.training.mapped_triples
+val_triples   = dataset.validation.mapped_triples
+test_triples  = dataset.testing.mapped_triples
+num_entities  = dataset.num_entities
+num_relations = dataset.num_relations
+
+print(f"Entities:      {num_entities}")
+print(f"Relations:     {num_relations}")
+print(f"Train triples: {len(train_triples)}")
+print(f"Val triples:   {len(val_triples)}")
+print(f"Test triples:  {len(test_triples)}")
+
+entity_to_id   = dataset.training.entity_to_id
+relation_to_id = dataset.training.relation_to_id
+id_to_entity   = {v: k for k, v in entity_to_id.items()}
+id_to_relation = {v: k for k, v in relation_to_id.items()}
+
+# Inverse relations
+heads = train_triples[:, 0]
+relations = train_triples[:, 1]
+tails = train_triples[:, 2]
+
+fwd_src = heads
+fwd_dst = tails
+fwd_rel = relations
+inv_src = tails
+inv_dst = heads
+inv_rel = relations + num_relations
+
+edge_index = torch.stack([
+    torch.cat([fwd_src, inv_src]),
+    torch.cat([fwd_dst, inv_dst])
+], dim=0).to(device)
+edge_type = torch.cat([fwd_rel, inv_rel]).to(device)
+total_relations = num_relations * 2
+
+print(f"\nEdge index shape (with inverses): {edge_index.shape}")
+
+all_true_triples = set()
+for split in [train_triples, val_triples, test_triples]:
+    for h, r, t in split.tolist():
+        all_true_triples.add((h, r, t))
+
+class GATv2DistMultLinkPredictor(nn.Module):
+    """GATv2 with 2 layers (2-hop) + DistMult decoder"""
+    def __init__(self, num_entities, num_relations,
+                 emb_dim=200, hidden_dim=200,
+                 heads=4, dropout=0.3):
+        super().__init__()
+        self.dropout = dropout
+        self.emb_dim = emb_dim
+
+        self.entity_emb = nn.Embedding(num_entities, emb_dim)
+        nn.init.xavier_uniform_(self.entity_emb.weight)
+
+        self.relation_emb = nn.Embedding(num_relations, emb_dim)
+        nn.init.xavier_uniform_(self.relation_emb.weight)
+
+        # 2 GATv2 layers
+        self.conv1 = GATv2Conv(
+            in_channels=emb_dim,
+            out_channels=hidden_dim // heads,
+            heads=heads,
+            dropout=dropout,
+            concat=True,
+            add_self_loops=True
+        )
+        self.conv2 = GATv2Conv(
+            in_channels=hidden_dim,
+            out_channels=emb_dim,
+            heads=1,
+            dropout=dropout,
+            concat=False,
+            add_self_loops=True
+        )
+
+        self.bn1 = nn.BatchNorm1d(hidden_dim)
+        self.bn2 = nn.BatchNorm1d(emb_dim)
+        self.attention_weights = None
+
+    def encode(self, edge_index, return_attention=False):
+        x = self.entity_emb.weight
+
+        if return_attention:
+            x, (edge_idx_out, attn) = self.conv1(
+                x, edge_index, return_attention_weights=True
+            )
+            self.attention_weights = (edge_idx_out, attn)
+        else:
+            x = self.conv1(x, edge_index)
+        x = self.bn1(x)
+        x = F.elu(x)
+        x = F.dropout(x, p=self.dropout, training=self.training)
+
+        x = self.conv2(x, edge_index)
+        x = self.bn2(x)
+        return x
+
+    def distmult_score(self, h_emb, r_emb, t_emb):
+        return (h_emb * r_emb * t_emb).sum(dim=-1)
+
+    def forward(self, edge_index, head_idx, rel_idx, tail_idx):
+        entity_emb = self.encode(edge_index)
+        h_emb = entity_emb[head_idx]
+        t_emb = entity_emb[tail_idx]
+        r_emb = self.relation_emb(rel_idx)
+        return self.distmult_score(h_emb, r_emb, t_emb)
+
+
+model = GATv2DistMultLinkPredictor(
+    num_entities=num_entities,
+    num_relations=num_relations,
+    emb_dim=200,
+    hidden_dim=200,
+    heads=4,
+    dropout=0.3
+).to(device)
+
+print(f"\nModel parameters: {sum(p.numel() for p in model.parameters()):,}")
+
+def negative_sampling(pos_triples, num_entities,
+                      all_true_triples, neg_ratio=50):
+    neg_triples = []
+    for h, r, t in pos_triples.tolist():
+        for _ in range(neg_ratio):
+            attempts = 0
+            while attempts < 20:
+                if np.random.random() < 0.5:
+                    neg_h = np.random.randint(0, num_entities)
+                    if (neg_h, r, t) not in all_true_triples and neg_h != h:
+                        neg_triples.append([neg_h, r, t])
+                        break
+                else:
+                    neg_t = np.random.randint(0, num_entities)
+                    if (h, r, neg_t) not in all_true_triples and neg_t != t:
+                        neg_triples.append([h, r, neg_t])
+                        break
+                attempts += 1
+    return torch.tensor(neg_triples, dtype=torch.long)
+
+def compute_mrr(model, triples, edge_index,
+                num_entities, all_true_triples, device,
+                max_samples=400):
+    model.eval()
+    entity_emb = model.encode(edge_index)
+    mrr_total = 0.0
+    hits5 = hits10 = hits15 = 0
+    n = min(len(triples), max_samples)
+    sample_idx = np.random.choice(len(triples), n, replace=False)
+
+    with torch.no_grad():
+        for idx in sample_idx:
+            h, r, t = triples[idx].tolist()
+            r_emb = model.relation_emb(torch.tensor([r], device=device))
+            h_emb = entity_emb[h].unsqueeze(0).expand(num_entities, -1)
+            r_exp = r_emb.expand(num_entities, -1)
+            scores = model.distmult_score(h_emb, r_exp, entity_emb)
+            for nt in range(num_entities):
+                if nt != t and (h, r, nt) in all_true_triples:
+                    scores[nt] = -1e9
+            rank = (scores >= scores[t]).sum().item()
+            mrr_total += 1.0 / rank
+            if rank <= 5: hits5 += 1
+            if rank <= 10: hits10 += 1
+            if rank <= 15: hits15 += 1
+    return (mrr_total/n, hits5/n, hits10/n, hits15/n)
+
+print("\n" + "="*60)
+print("TRAINING GATv2 (2 hops) + DistMult")
+print("="*60)
+
+optimizer = torch.optim.Adam(model.parameters(), lr=0.001, weight_decay=1e-5)
+scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+    optimizer, patience=20, factor=0.5
+)
+
+best_val_mrr = 0.0
+best_model_state = None
+train_losses = []
+val_mrrs = []
+val_epochs = []
+EPOCHS = 800
+PATIENCE_CHECKS = 12
+patience_count = 0
+
+print(f"Hyperparams: lr=0.001, wd=1e-5, dropout=0.3, "
+      f"heads=4, emb=200, neg_ratio=50, 2-hop")
+print(f"{'Epoch':>6} | {'Loss':>8} | {'Val MRR':>8} | "
+      f"{'H@5':>6} | {'H@10':>7} | {'H@15':>7}")
+print("-" * 55)
+
+train_triples_dev = train_triples.to(device)
+
+for epoch in range(1, EPOCHS + 1):
+    model.train()
+    neg_triples = negative_sampling(
+        train_triples, num_entities, all_true_triples, neg_ratio=50
+    ).to(device)
+
+    pos_h = train_triples_dev[:, 0]
+    pos_r = train_triples_dev[:, 1]
+    pos_t = train_triples_dev[:, 2]
+    neg_h = neg_triples[:, 0]
+    neg_r = neg_triples[:, 1]
+    neg_t = neg_triples[:, 2]
+
+    all_h = torch.cat([pos_h, neg_h])
+    all_r = torch.cat([pos_r, neg_r])
+    all_t = torch.cat([pos_t, neg_t])
+    labels = torch.cat([
+        torch.ones(len(pos_h)),
+        torch.zeros(len(neg_h))
+    ]).to(device)
+
+    optimizer.zero_grad()
+    raw_scores = model(edge_index, all_h, all_r, all_t)
+    scores = torch.sigmoid(raw_scores)
+    loss = F.binary_cross_entropy(scores, labels)
+    loss.backward()
+    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    optimizer.step()
+    train_losses.append(loss.item())
+
+    if epoch % 10 == 0:
+        val_mrr, h5, h10, h15 = compute_mrr(
+            model, val_triples, edge_index,
+            num_entities, all_true_triples, device, max_samples=400
+        )
+        val_mrrs.append(val_mrr)
+        val_epochs.append(epoch)
+        scheduler.step(1 - val_mrr)
+
+        print(f"{epoch:>6} | {loss.item():>8.4f} | "
+              f"{val_mrr:>8.4f} | {h5:>6.3f} | "
+              f"{h10:>7.3f} | {h15:>7.3f}")
+
+        if val_mrr > best_val_mrr:
+            best_val_mrr = val_mrr
+            best_model_state = {
+                k: v.clone() for k, v in model.state_dict().items()
+            }
+            patience_count = 0
+        else:
+            patience_count += 1
+            if patience_count >= PATIENCE_CHECKS:
+                print(f"\nEarly stopping at epoch {epoch}")
+                break
+
+model.load_state_dict(best_model_state)
+print(f"\nBest Val MRR: {best_val_mrr:.4f}")
+
+os.makedirs('results', exist_ok=True)
+
+# Save per-epoch training log to CSV
+train_log_df = pd.DataFrame({
+    'epoch': list(range(1, len(train_losses) + 1)),
+    'loss': train_losses,
+})
+# Add val_mrr column (aligned by epoch)
+val_mrr_dict = dict(zip(val_epochs, val_mrrs))
+train_log_df['val_mrr'] = train_log_df['epoch'].map(val_mrr_dict)
+train_log_df.to_csv('results/train_log.csv', index=False)
+print("Saved: results/train_log.csv")
+
+
+print("\n" + "="*60)
+print("EVALUATING ON TEST SET")
+print("="*60)
+
+model.eval()
+entity_emb = model.encode(edge_index)
+mrr_total = mr_total = 0.0
+hits5 = hits10 = hits15 = 0
+auc_labels = []
+auc_scores = []
+
+with torch.no_grad():
+    for idx in range(len(test_triples)):
+        h, r, t = test_triples[idx].tolist()
+        r_emb = model.relation_emb(torch.tensor([r], device=device))
+        h_emb = entity_emb[h].unsqueeze(0).expand(num_entities, -1)
+        r_exp = r_emb.expand(num_entities, -1)
+        scores = model.distmult_score(h_emb, r_exp, entity_emb)
+        for nt in range(num_entities):
+            if nt != t and (h, r, nt) in all_true_triples:
+                scores[nt] = -1e9
+        rank = (scores >= scores[t]).sum().item()
+        mrr_total += 1.0 / rank
+        mr_total += rank
+        if rank <= 5: hits5 += 1
+        if rank <= 10: hits10 += 1
+        if rank <= 15: hits15 += 1
+        true_score = scores[t].item()
+        auc_labels.append(1)
+        auc_scores.append(true_score)
+        for _ in range(5):
+            neg_t = np.random.randint(0, num_entities)
+            attempts = 0
+            while (h, r, neg_t) in all_true_triples and attempts < 10:
+                neg_t = np.random.randint(0, num_entities)
+                attempts += 1
+            auc_labels.append(0)
+            auc_scores.append(scores[neg_t].item())
+
+n_test = len(test_triples)
+MRR = mrr_total / n_test
+MR = mr_total / n_test
+H5 = hits5 / n_test
+H10 = hits10 / n_test
+H15 = hits15 / n_test
+AUC = roc_auc_score(auc_labels, auc_scores)
+
+print(f"\n{'Metric':<12} {'GATv2+DistMult (2-hop)':>22}")
+print("-" * 35)
+print(f"{'MRR':<12} {MRR:>22.4f}")
+print(f"{'MR':<12} {MR:>22.2f}")
+print(f"{'Hits@5':<12} {H5:>22.4f}")
+print(f"{'Hits@10':<12} {H10:>22.4f}")
+print(f"{'Hits@15':<12} {H15:>22.4f}")
+print(f"{'AUC':<12} {AUC:>22.4f}")
+
+
+metrics_df = pd.DataFrame({
+    'Metric': ['MRR','MR','Hits@5','Hits@10','Hits@15','AUC'],
+    'GATv2_DistMult_2hop': [MRR, MR, H5, H10, H15, AUC]
+})
+metrics_df.to_csv('results/umls_metrics.csv', index=False)
+print("Saved: results/umls_metrics.csv")
+
+torch.save(model.state_dict(), 'results/gatv2_umls.pt')
+print("Saved: results/gatv2_umls.pt")
+
+# Training curves
+fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+axes[0].plot(train_losses, alpha=0.7, color='steelblue')
+axes[0].set_xlabel('Epoch')
+axes[0].set_ylabel('BCE Loss')
+axes[0].set_title('Training Loss - GATv2 (2-hop) + DistMult on UMLS')
+axes[0].grid(True, alpha=0.3)
+
+if val_mrrs:
+    axes[1].plot(val_epochs, val_mrrs, color='darkorange',
+                 marker='o', markersize=4)
+    axes[1].set_xlabel('Epoch')
+    axes[1].set_ylabel('MRR')
+    axes[1].set_title('Validation MRR - UMLS (2-hop)')
+    axes[1].grid(True, alpha=0.3)
+
+plt.tight_layout()
+plt.savefig('results/training_curves.png', dpi=150, bbox_inches='tight')
+plt.close()
+print("Saved: results/training_curves.png")
+
+print("\n" + "="*60)
+print("FINAL RESULTS SUMMARY")
+print("="*60)
+print(f"\nLink Prediction - UMLS (GATv2 2-hop + DistMult)")
+print("-" * 30)
+print(f"  MRR      : {MRR:.4f}")
+print(f"  MR       : {MR:.2f}")
+print(f"  Hits@5   : {H5:.4f}")
+print(f"  Hits@10  : {H10:.4f}")
+print(f"  Hits@15  : {H15:.4f}")
+print(f"  AUC      : {AUC:.4f}")
+
+print("\nAll done. Results saved in ./results/")
+print("\nNOTE: This is a training-only script. The trained model")
+print("can now be used by visualize_umls_results.py to generate")
+print("ROC curves, FP comparisons, and other figures.")
